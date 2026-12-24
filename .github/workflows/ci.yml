@@ -31,26 +31,39 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.11'
+          python-version: '3.12'
+          cache: pip
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
 
       - name: Lint
         run: |
           ruff check .
-
-      - name: Train model artifact
-        run: |
-          python scripts/train_model.py
 
       - name: Run tests
         env:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/fraud
           REDIS_HOST: 127.0.0.1
           REDIS_PORT: 6379
-          RUN_INTEGRATION: 'true'
         run: |
           pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the full stack and score a payment
+        run: |
+          docker compose up --build --wait --detach
+          for i in $(seq 1 30); do curl -sf localhost:8000/ready && break; sleep 1; done
+          curl -sf localhost:8000/v1/transactions/score -H 'Content-Type: application/json' -d '{
+            "transaction_id": "ci-1", "idempotency_key": "ci-1", "user_id": "ci", "amount_minor": 90000,
+            "currency": "USD", "merchant_id": "m_1", "merchant_category": "electronics",
+            "device_id": "d_1", "ip_country": "US", "timestamp": "2026-08-08T14:00:00Z"
+          }' | tee /dev/stderr | grep -q '"stage":"model"'
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs

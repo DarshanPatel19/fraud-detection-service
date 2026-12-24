@@ -8,3 +8,4 @@ reports/
 .pytest_cache/
 *.joblib
 CLAUDE.md
+dump.rdb
