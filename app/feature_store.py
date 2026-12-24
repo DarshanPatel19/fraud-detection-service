@@ -1,10 +1,46 @@
 from __future__ import annotations
 
-import math
 import os
 from typing import Any
 
 import redis
+
+from app.features import DAY, HOUR, build_features
+
+HISTORY_TTL = 90 * DAY
+
+# Reads the user's history, then records this transaction, in one atomic step.
+# The raw reading is cached per transaction, so a retry returns the original
+# values and never counts the same payment twice.
+OBSERVE_LUA = """
+local cached = redis.call('GET', KEYS[4])
+if cached then return cjson.decode(cached) end
+
+local txn, ts, amount = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
+local hour, day, ttl = tonumber(ARGV[4]), tonumber(ARGV[5]), tonumber(ARGV[6])
+
+redis.call('ZADD', KEYS[1], ts, txn)
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ts - day)
+local h = redis.call('HMGET', KEYS[2], 'count', 'sum', 'sum_sq')
+local reading = {
+  tostring(redis.call('ZCOUNT', KEYS[1], '(' .. (ts - hour), ts)),
+  tostring(redis.call('ZCOUNT', KEYS[1], '(' .. (ts - day), ts)),
+  h[1] or '0', h[2] or '0', h[3] or '0'
+}
+for i = 7, 10 do  -- user, merchant, device, country: when was each first seen?
+  redis.call('HSETNX', KEYS[3], ARGV[i], ts)
+  reading[#reading + 1] = redis.call('HGET', KEYS[3], ARGV[i])
+end
+
+redis.call('HINCRBYFLOAT', KEYS[2], 'count', 1)
+redis.call('HINCRBYFLOAT', KEYS[2], 'sum', ARGV[3])
+redis.call('HINCRBYFLOAT', KEYS[2], 'sum_sq', string.format('%.0f', amount * amount))
+redis.call('EXPIRE', KEYS[1], day)
+redis.call('EXPIRE', KEYS[2], ttl)
+redis.call('EXPIRE', KEYS[3], ttl)
+redis.call('SET', KEYS[4], cjson.encode(reading), 'EX', day)
+return reading
+"""
 
 
 class FeatureStore:
@@ -13,8 +49,13 @@ class FeatureStore:
             host=os.environ.get("REDIS_HOST", "127.0.0.1"),
             port=int(os.environ.get("REDIS_PORT", "6379")),
             db=int(os.environ.get("REDIS_DB", "0")),
-            decode_responses=True,
+            socket_connect_timeout=0.25,
+            socket_timeout=0.25,
         )
+        self._observe = self._client.register_script(OBSERVE_LUA)
+
+    def ping(self) -> bool:
+        return bool(self._client.ping())
 
     def compute_features(
         self,
@@ -27,48 +68,25 @@ class FeatureStore:
         ip_country: str,
         timestamp: int,
     ) -> dict[str, Any]:
-        pipe = self._client.pipeline(transaction=True)
-        vel_key = f"vel:{user_id}"
-        pipe.zadd(vel_key, {transaction_id: timestamp})
-        pipe.zremrangebyscore(vel_key, "-inf", timestamp - 3600)
-        pipe.zcard(vel_key)
-        pipe.expire(vel_key, 86400)
-
-        user_hash = f"dev:{user_id}"
-        pipe.hincrbyfloat(user_hash, "count", 1)
-        pipe.hincrbyfloat(user_hash, "sum", amount_minor)
-        pipe.hincrbyfloat(user_hash, "sum_sq", amount_minor * amount_minor)
-        pipe.expire(user_hash, 86400)
-
-        merchant_key = f"novelty:{user_id}:merchant"
-        device_key = f"novelty:{user_id}:device"
-        country_key = f"novelty:{user_id}:country"
-        pipe.sismember(merchant_key, merchant_id)
-        pipe.sismember(device_key, device_id)
-        pipe.sismember(country_key, ip_country)
-        pipe.sadd(merchant_key, merchant_id)
-        pipe.sadd(device_key, device_id)
-        pipe.sadd(country_key, ip_country)
-        pipe.expire(merchant_key, 86400)
-        pipe.expire(device_key, 86400)
-        pipe.expire(country_key, 86400)
-
-        result = pipe.execute()
-        velocity_count = int(result[2])
-        count, total, total_sq = (
-            float(value) if value is not None else 0.0
-            for value in self._client.hmget(user_hash, ["count", "sum", "sum_sq"])
+        prefix = f"user:{{{user_id}}}"
+        reading = self._observe(
+            keys=[f"{prefix}:times", f"{prefix}:spend", f"{prefix}:first_seen", f"{prefix}:txn:{transaction_id}"],
+            args=[
+                transaction_id, timestamp, amount_minor, HOUR, DAY, HISTORY_TTL,
+                "user", f"merchant:{merchant_id}", f"device:{device_id}", f"country:{ip_country}",
+            ],
         )
-        mean = total / count if count else 0.0
-        variance = total_sq / count - mean * mean if count else 0.0
-        stddev = math.sqrt(max(variance, 0.0))
-        zscore = (amount_minor - mean) / stddev if stddev else 0.0
-
-        return {
-            "velocity_1h": velocity_count,
-            "velocity_24h": velocity_count,
-            "amount_zscore": round(zscore, 6),
-            "merchant_new": result[8] == 0,
-            "device_new": result[9] == 0,
-            "country_new": result[10] == 0,
-        }
+        v1h, v24h, count, total, total_sq, user, merchant, device, country = (float(value) for value in reading)
+        return build_features(
+            amount=amount_minor,
+            now=timestamp,
+            v1h=int(v1h),
+            v24h=int(v24h),
+            count=count,
+            total=total,
+            total_sq=total_sq,
+            user_since=int(user),
+            merchant_since=int(merchant),
+            device_since=int(device),
+            country_since=int(country),
+        )

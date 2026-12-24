@@ -5,6 +5,11 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . ./
+COPY app ./app
+COPY scripts ./scripts
+COPY static ./static
+RUN python -m scripts.train_model && useradd --system fraud
 
+USER fraud
+EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

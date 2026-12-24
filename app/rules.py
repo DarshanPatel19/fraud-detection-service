@@ -22,17 +22,21 @@ class RulesEngine:
         payload = dict(request)
         payload.update(features)
 
+        # A hard rule decides on its own. Flags accumulate, so the audit trail
+        # shows every signal that fired and not only the first one.
+        flags: list[str] = []
         for rule in self._rules:
-            if self._matches(rule.get("when"), payload):
-                outcome = rule.get("outcome", "flag")
-                reason = rule.get("reason")
-                if outcome == "hard_decline":
-                    return {"decision": "decline", "reasons": [reason], "stage": "rules"}
-                if outcome == "hard_approve":
-                    return {"decision": "approve", "reasons": [reason], "stage": "rules"}
-                return {"decision": "review", "reasons": [reason], "stage": "model"}
+            if not self._matches(rule.get("when"), payload):
+                continue
+            outcome = rule.get("outcome", "flag")
+            if outcome == "hard_decline":
+                return {"decision": "decline", "reasons": [rule["reason"]], "stage": "rules"}
+            if outcome == "hard_approve":
+                return {"decision": "approve", "reasons": [rule["reason"]], "stage": "rules"}
+            flags.append(rule["reason"])
 
-        return {"decision": "review", "reasons": [], "stage": "model"}
+        # Used as the final answer only when the model is unavailable.
+        return {"decision": "review" if flags else "approve", "reasons": flags, "stage": "model"}
 
     def _matches(self, condition: Any, payload: Mapping[str, Any]) -> bool:
         if condition is None:

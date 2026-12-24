@@ -1,320 +1,153 @@
-import os
+from __future__ import annotations
+
 import threading
 import uuid
+from typing import Any
 
-import psycopg
 import pytest
 import redis
 from fastapi.testclient import TestClient
 
+from app.circuit_breaker import CircuitBreaker
 from app.feature_store import FeatureStore
-from app.main import TransactionRequest, app
+from app.main import app
+from app.model import ModelArtifact
+from app.models import TransactionRequest
+from tests.conftest import make_payment
+
+URL = "/v1/transactions/score"
 
 
-@pytest.fixture(autouse=True)
-def clear_test_redis() -> None:
-    client = redis.Redis(host="127.0.0.1", port=6379, db=15, decode_responses=True)
-    client.flushdb()
+def rows(sql: str, *args: Any) -> list[tuple]:
+    with app.state.store._pool.connection() as connection:
+        return connection.execute(sql, args).fetchall()
 
 
-def test_health_check() -> None:
-    with TestClient(app) as client:
-        response = client.get("/health")
+class StubClassifier:
+    def __init__(self, score: float | None) -> None:
+        self.score = score
 
-    assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
-
-
-def test_score_transaction() -> None:
-    payload = {
-        "transaction_id": f"txn_{uuid.uuid4().hex[:8]}",
-        "idempotency_key": f"key_{uuid.uuid4().hex[:8]}",
-        "user_id": "u_1001",
-        "amount_minor": 750,
-        "currency": "USD",
-        "merchant_id": "m_552",
-        "merchant_category": "electronics",
-        "device_id": "d_77",
-        "ip_country": "US",
-        "timestamp": "2026-08-08T14:22:31Z",
-    }
-
-    with TestClient(app) as client:
-        response = client.post("/v1/transactions/score", json=payload)
-
-    assert response.status_code == 200
-    assert response.json()["decision"] == "approve"
-    assert response.json()["stage"] == "rules"
-    assert response.json()["reasons"] == ["trusted_user"]
-    assert response.json()["score"] is None
-    latency_ms = response.json()["latency_ms"]
-    assert isinstance(latency_ms, float)
-    assert latency_ms >= 0.0
+    def predict_proba(self, _: Any) -> list[list[float]]:
+        if self.score is None:
+            raise ValueError("broken model")
+        return [[1 - self.score, self.score]]
 
 
-def test_rules_engine_hard_decline_short_circuits() -> None:
-    payload = {
-        "transaction_id": f"txn_decline_{uuid.uuid4().hex[:8]}",
-        "idempotency_key": f"key_decline_{uuid.uuid4().hex[:8]}",
-        "user_id": f"u_{uuid.uuid4().hex[:8]}",
-        "amount_minor": 200000,
-        "currency": "USD",
-        "merchant_id": f"m_{uuid.uuid4().hex[:8]}",
-        "merchant_category": "electronics",
-        "device_id": f"d_{uuid.uuid4().hex[:8]}",
-        "ip_country": "US",
-        "timestamp": "2026-08-08T14:22:31Z",
-    }
-
-    with TestClient(app) as client:
-        response = client.post("/v1/transactions/score", json=payload)
-
-    assert response.status_code == 200
-    assert response.json()["decision"] == "decline"
-    assert response.json()["stage"] == "rules"
-    assert response.json()["reasons"] == ["amount_above_ceiling"]
-    assert response.json()["score"] is None
+def install_model(score: float | None) -> None:
+    app.state.store._model = ModelArtifact(StubClassifier(score), threshold=0.5, version="stub")
+    app.state.store._model_breaker = CircuitBreaker(max_duration_seconds=1.0)
 
 
-def test_rules_engine_hard_approve_short_circuits() -> None:
-    payload = {
-        "transaction_id": f"txn_approve_{uuid.uuid4().hex[:8]}",
-        "idempotency_key": f"key_approve_{uuid.uuid4().hex[:8]}",
-        "user_id": "u_1001",
-        "amount_minor": 250,
-        "currency": "USD",
-        "merchant_id": "m_552",
-        "merchant_category": "electronics",
-        "device_id": "d_77",
-        "ip_country": "US",
-        "timestamp": "2026-08-08T14:22:31Z",
-    }
-
-    with TestClient(app) as client:
-        response = client.post("/v1/transactions/score", json=payload)
-
-    assert response.status_code == 200
-    assert response.json()["decision"] == "approve"
-    assert response.json()["stage"] == "rules"
-    assert response.json()["reasons"] == ["trusted_user"]
-    assert response.json()["score"] is None
+def test_health_ready_and_metrics(client: TestClient) -> None:
+    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/ready").json() == {"postgres": True, "redis": True}
+    assert "fraud_decisions_total" in client.get("/metrics").text
 
 
-def test_rules_engine_flag_routes_to_model_stage() -> None:
-    payload = {
-        "transaction_id": f"txn_flag_{uuid.uuid4().hex[:8]}",
-        "idempotency_key": f"key_flag_{uuid.uuid4().hex[:8]}",
-        "user_id": f"u_{uuid.uuid4().hex[:8]}",
-        "amount_minor": 5000,
-        "currency": "USD",
-        "merchant_id": f"m_{uuid.uuid4().hex[:8]}",
-        "merchant_category": "electronics",
-        "device_id": f"d_{uuid.uuid4().hex[:8]}",
-        "ip_country": "US",
-        "timestamp": "2026-08-08T14:22:31Z",
-    }
-
-    with TestClient(app) as client:
-        response = client.post("/v1/transactions/score", json=payload)
-
-    assert response.status_code == 200
-    assert response.json()["decision"] == "review"
-    stage = response.json()["stage"]
-    assert stage in ("model", "rules_fallback")
-    assert response.json()["reasons"] == ["new_merchant_for_user"]
-    if stage == "model":
-        score = response.json()["score"]
-        assert isinstance(score, float)
-        assert 0.0 <= score <= 1.0
-    else:
-        assert response.json()["score"] is None
+def test_hard_decline(pay) -> None:
+    body = pay(amount_minor=200_000)
+    assert (body["decision"], body["stage"], body["reasons"]) == ("decline", "rules", ["amount_above_ceiling"])
 
 
-def test_replays_identical_request_with_same_idempotency_key() -> None:
-    payload = {
-        "transaction_id": f"txn_{uuid.uuid4().hex[:8]}",
-        "idempotency_key": f"key_{uuid.uuid4().hex[:8]}",
-        "user_id": "u_1042",
-        "amount_minor": 84900,
-        "currency": "USD",
-        "merchant_id": "m_552",
-        "merchant_category": "electronics",
-        "device_id": "d_77",
-        "ip_country": "US",
-        "timestamp": "2026-08-08T14:22:31Z",
-    }
-
-    with TestClient(app) as client:
-        first = client.post("/v1/transactions/score", json=payload)
-        second = client.post("/v1/transactions/score", json=payload)
-
-    assert first.status_code == 200
-    assert second.status_code == 200
-    assert second.json() == first.json()
+@pytest.mark.parametrize(("score", "decision"), [(0.9, "review"), (0.1, "approve")])
+def test_model_decides_ambiguous_payments(client: TestClient, pay, score: float, decision: str) -> None:
+    install_model(score)
+    body = pay()
+    assert (body["stage"], body["decision"], body["score"]) == ("model", decision, score)
+    assert body["model_version"] == "stub"
 
 
-def test_reused_idempotency_key_with_different_payload_returns_422() -> None:
-    payload = {
-        "transaction_id": f"txn_{uuid.uuid4().hex[:8]}",
-        "idempotency_key": f"key_{uuid.uuid4().hex[:8]}",
-        "user_id": "u_1042",
-        "amount_minor": 84900,
-        "currency": "USD",
-        "merchant_id": "m_552",
-        "merchant_category": "electronics",
-        "device_id": "d_77",
-        "ip_country": "US",
-        "timestamp": "2026-08-08T14:22:31Z",
-    }
-    replay_payload = {**payload, "amount_minor": 90000}
-
-    with TestClient(app) as client:
-        first = client.post("/v1/transactions/score", json=payload)
-        second = client.post("/v1/transactions/score", json=replay_payload)
-
-    assert first.status_code == 200
-    assert second.status_code == 422
+def test_same_merchant_burst_is_never_waved_through(pay) -> None:
+    user = f"u_{uuid.uuid4().hex}"
+    decisions = [
+        pay(user_id=user, amount_minor=90_000, timestamp=f"2026-08-08T14:00:{i:02d}Z")["decision"] for i in range(9)
+    ]
+    assert "approve" not in decisions
 
 
-def test_concurrent_requests_with_same_key_create_one_decision() -> None:
-    payload = {
-        "transaction_id": f"txn_concurrency_{uuid.uuid4().hex[:8]}",
-        "idempotency_key": f"key_concurrency_{uuid.uuid4().hex[:8]}",
-        "user_id": "u_1042",
-        "amount_minor": 84900,
-        "currency": "USD",
-        "merchant_id": "m_552",
-        "merchant_category": "electronics",
-        "device_id": "d_77",
-        "ip_country": "US",
-        "timestamp": "2026-08-08T14:22:31Z",
-    }
+def test_trusted_user_on_new_device_abroad_is_checked(pay) -> None:
+    first = pay(user_id="u_1001", device_id="d_home", timestamp="2026-08-01T10:00:00Z")
+    later = pay(user_id="u_1001", device_id="d_other", ip_country="BR", amount_minor=99_000)
+    assert first["reasons"] == ["trusted_user"]
+    assert later["decision"] == "review"
+    assert {"new_device", "new_country"} <= set(later["reasons"])
 
-    with TestClient(app) as client:
-        store = client.app.state.store
-        responses: list[dict[str, object]] = []
-        errors: list[BaseException] = []
-        barrier = threading.Barrier(20)
 
-        def fire_request() -> None:
-            try:
-                barrier.wait()
-                req = TransactionRequest(**payload)
-                responses.append(store.score_transaction(req).model_dump())
-            except BaseException as exc:  # pragma: no cover - exercised by the regression
-                errors.append(exc)
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"amount_minor": -500}, {"amount_minor": 0}, {"currency": "usd"}, {"ip_country": "USA"}, {"user_id": ""},
+        {"timestamp": "2026-08-08T14:00:00"}, {"timestamp": "2999-01-01T00:00:00Z"},
+    ],
+)
+def test_invalid_input_is_rejected(client: TestClient, bad: dict[str, Any]) -> None:
+    assert client.post(URL, json=make_payment(**bad)).status_code == 422
 
-        threads = [threading.Thread(target=fire_request) for _ in range(20)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+
+def test_retry_returns_the_original_and_is_counted_once(client: TestClient, redis_client: redis.Redis) -> None:
+    payment = make_payment()
+    answers = [client.post(URL, json=payment).json() for _ in range(5)]
+    assert all(answer == answers[0] for answer in answers)
+    assert redis_client.hget(f"user:{{{payment['user_id']}}}:spend", "count") == b"1"
+
+
+def test_reused_key_or_transaction_id_is_rejected(client: TestClient) -> None:
+    payment = make_payment()
+    assert client.post(URL, json=payment).status_code == 200
+    assert client.post(URL, json={**payment, "amount_minor": 1}).status_code == 422
+    assert client.post(URL, json={**payment, "idempotency_key": "other-" + uuid.uuid4().hex}).status_code == 422
+
+
+def test_concurrent_duplicates_create_one_decision(client: TestClient, redis_client: redis.Redis) -> None:
+    payment = make_payment(amount_minor=84_900)
+    request = TransactionRequest(**payment)
+    barrier, answers, errors = threading.Barrier(20), [], []
+
+    def fire() -> None:
+        try:
+            barrier.wait()
+            answers.append(app.state.store.score_transaction(request).model_dump())
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fire) for _ in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
 
     assert not errors
-    assert len(responses) == 20
-    assert len({response["decision_id"] for response in responses}) == 1
-    assert all(response == responses[0] for response in responses)
-
-    database_url = os.environ.get("DATABASE_URL", "postgresql://darshanpatel@localhost:5432/fraud")
-    with psycopg.connect(database_url) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT COUNT(*) FROM decisions WHERE transaction_id = %s",
-                (payload["transaction_id"],),
-            )
-            decision_count = cur.fetchone()[0]
-            cur.execute(
-                "SELECT COUNT(*) FROM idempotency_keys WHERE key = %s",
-                (payload["idempotency_key"],),
-            )
-            idempotency_count = cur.fetchone()[0]
-
-    assert decision_count == 1
-    assert idempotency_count == 1
+    assert len(answers) == 20 and all(answer == answers[0] for answer in answers)
+    assert rows("SELECT COUNT(*) FROM decisions WHERE transaction_id = %s", payment["transaction_id"]) == [(1,)]
+    assert redis_client.hget(f"user:{{{payment['user_id']}}}:spend", "count") == b"1"
 
 
-def test_score_transaction_persists_feature_values_from_redis() -> None:
-    previous_db = os.environ.get("REDIS_DB")
-    os.environ["REDIS_DB"] = "15"
-    try:
-        redis.Redis(host="127.0.0.1", port=6379, db=15, decode_responses=True).flushdb()
-
-        payload = {
-            "transaction_id": f"txn_feature_{uuid.uuid4().hex[:8]}",
-            "idempotency_key": f"key_feature_{uuid.uuid4().hex[:8]}",
-            "user_id": "u_1042",
-            "amount_minor": 84900,
-            "currency": "USD",
-            "merchant_id": "m_552",
-            "merchant_category": "electronics",
-            "device_id": "d_77",
-            "ip_country": "US",
-            "timestamp": "2026-08-08T14:22:31Z",
-        }
-
-        with TestClient(app) as client:
-            response = client.post("/v1/transactions/score", json=payload)
-
-        assert response.status_code == 200
-
-        database_url = os.environ.get("DATABASE_URL", "postgresql://darshanpatel@localhost:5432/fraud")
-        with psycopg.connect(database_url) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT features FROM decisions WHERE transaction_id = %s",
-                    (payload["transaction_id"],),
-                )
-                row = cur.fetchone()
-
-        assert row is not None
-        features = row[0]
-        assert features["velocity_1h"] == 1
-        assert features["velocity_24h"] == 1
-        assert features["merchant_new"] is True
-        assert features["device_new"] is True
-        assert features["country_new"] is True
-        assert "amount_zscore" in features
-    finally:
-        if previous_db is None:
-            os.environ.pop("REDIS_DB", None)
-        else:
-            os.environ["REDIS_DB"] = previous_db
+def test_failed_request_can_be_retried(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    payment = make_payment()
+    request = TransactionRequest(**payment)
+    with monkeypatch.context() as patch:
+        patch.setattr(app.state.store, "_decide", lambda _: (_ for _ in ()).throw(RuntimeError("crash")))
+        with pytest.raises(RuntimeError):
+            app.state.store.score_transaction(request)
+    assert client.post(URL, json=payment).status_code == 200
 
 
-def test_redis_feature_store_tracks_velocity_deviation_and_novelty() -> None:
-    client = redis.Redis(host="127.0.0.1", port=6379, db=15, decode_responses=True)
-    client.flushdb()
-    store = FeatureStore(client=redis.Redis(host="127.0.0.1", port=6379, db=15, decode_responses=True))
+def test_broken_model_falls_back_to_rules(client: TestClient, pay) -> None:
+    install_model(None)
+    body = pay()
+    assert (body["stage"], body["score"], body["decision"]) == ("rules_fallback", None, "review")
 
-    first = store.compute_features(
-        user_id="u_1042",
-        transaction_id="txn_1",
-        amount_minor=1000,
-        merchant_id="m_001",
-        device_id="d_001",
-        ip_country="US",
-        timestamp=1_700_000_000,
+
+def test_redis_outage_degrades_instead_of_failing(client: TestClient, pay) -> None:
+    app.state.store._feature_store = FeatureStore(redis.Redis(port=1, socket_connect_timeout=0.1))
+    assert (pay()["decision"], pay()["stage"]) == ("review", "degraded")
+    assert pay(ip_country="KP")["decision"] == "decline"
+    assert client.get("/ready").status_code == 503
+
+
+def test_audit_row_matches_the_response(pay) -> None:
+    body = pay()
+    [(decision, features, hits)] = rows(
+        "SELECT decision, features, rule_hits FROM decisions WHERE decision_id = %s", body["decision_id"]
     )
-    second = store.compute_features(
-        user_id="u_1042",
-        transaction_id="txn_2",
-        amount_minor=2000,
-        merchant_id="m_001",
-        device_id="d_001",
-        ip_country="US",
-        timestamp=1_700_000_100,
-    )
-
-    assert first["velocity_1h"] == 1
-    assert first["velocity_24h"] == 1
-    assert first["merchant_new"] is True
-    assert first["device_new"] is True
-    assert first["country_new"] is True
-    assert second["velocity_1h"] == 2
-    assert second["velocity_24h"] == 2
-    assert second["merchant_new"] is False
-    assert second["device_new"] is False
-    assert second["country_new"] is False
-    assert second["amount_zscore"] == 1.0
-
-
+    assert (decision, features, hits) == (body["decision"], body["features"], body["reasons"])
